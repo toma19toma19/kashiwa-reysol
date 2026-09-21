@@ -1509,23 +1509,41 @@ function normaliseScoreboardEvent(ev) {
     }] };
 }
 
-const ymd = d => `${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`;
+// ESPNのスコアボードは dates=YYYYMMDD-YYYYMMDD の範囲指定を受け付けなくなり（400が返る）、
+// 現在受け付けるのは単日 YYYYMMDD・月 YYYYMM・暦年 YYYY の3つ。
+// 秋春制のシーズンは暦年をまたぐので、シーズンが含まれる暦年を列挙して年単位で取得する。
+// 年指定はその暦年の全試合を返すため移行期シーズンの試合も混ざるが、
+// 呼び出し側が isCurrentSeason() で絞るのでそのまま渡してよい。
+function seasonYears(start) {
+    const from = start ? new Date(start) : new Date();
+    const to   = new Date(from.getTime() + 364 * 86400000);
+    const years = [];
+    for (let y = from.getFullYear(); y <= to.getFullYear(); y++) years.push(y);
+    return years;
+}
 
-// シーズン開幕日から1年分。366日以上の範囲はESPNが400を返す
-function seasonRange(start) {
-    const from = start || new Date();
-    return `${ymd(from)}-${ymd(new Date(from.getTime() + 364 * 86400000))}`;
+// 1年でも取得に失敗したら null を返す（欠けたものをキャッシュに焼き付けないため）
+async function fetchScoreboardYears(slug, start) {
+    const lists = await Promise.all(seasonYears(start).map(async year => {
+        const url = `https://site.api.espn.com/apis/site/v2/sports/soccer/${slug}` +
+                    `/scoreboard?dates=${year}&limit=1000`;
+        const res = await fetch(url).catch(() => null);
+        if (!res || !res.ok) return null;
+        const data = await res.json().catch(() => null);
+        if (!data) return null;
+        return (data.events || []).map(normaliseScoreboardEvent);
+    }));
+    return lists.some(l => l === null) ? null : mergeEvents(...lists);
 }
 
 // チーム別スケジュールAPIはシーズン移行直後などデータ登録が遅れることがあるため、
-// リーグ全体のスコアボード（開幕日から1年分）を予備の取得元として持っておく
+// リーグ全体のスコアボード（シーズンをまたぐ暦年すべて）を予備の取得元として持っておく
 let scoreboardCache = null;
 async function getLeagueScoreboard(start) {
     if (scoreboardCache) return scoreboardCache;
-    const res = await fetch(`${BASE}/scoreboard?dates=${seasonRange(start)}&limit=1000`);
-    if (!res.ok) return [];   // 一時的な失敗をキャッシュしない
-    const data = await res.json();
-    scoreboardCache = (data.events || []).map(normaliseScoreboardEvent);
+    const events = await fetchScoreboardYears('jpn.1', start);
+    if (!events) return [];   // 一時的な失敗をキャッシュしない
+    scoreboardCache = events;
     return scoreboardCache;
 }
 
@@ -1546,16 +1564,11 @@ function getCupEvents() {
 
 async function loadCupEvents() {
     const info  = await getSeasonInfo();
-    const range = seasonRange(info.start);
     const lists = await Promise.all(CUP_LEAGUES.map(async cup => {
-        const url = `https://site.api.espn.com/apis/site/v2/sports/soccer/${cup.slug}` +
-                    `/scoreboard?dates=${range}&limit=1000`;
-        const res = await fetch(url).catch(() => null);
-        if (!res || !res.ok) return [];
-        const data = await res.json().catch(() => null);
-        return (data?.events || [])
+        const events = await fetchScoreboardYears(cup.slug, info.start);
+        return (events || [])
             .filter(ev => (ev.competitions?.[0]?.competitors || []).some(c => c.team?.id === TEAM_ID))
-            .map(ev => ({ ...normaliseScoreboardEvent(ev), leagueJP: cup.label }));
+            .map(ev => ({ ...ev, leagueJP: cup.label }));
     }));
     return lists.flat();
 }
