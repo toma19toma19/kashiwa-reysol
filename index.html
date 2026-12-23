@@ -2030,18 +2030,17 @@ function renderMatchweek(dir) {
     const back = mwIndex === mwLatest ? ''
         : `<button class="mw-back" onclick="jumpMatchweek(${mwLatest})">直近の試合へ戻る</button>`;
 
-    // これから行われる試合は、天気・対戦成績・直近フォームを後追いで差し込む
+    // 天気・対戦成績・直近フォームを後追いで差し込む。終了した試合でも
+    // その試合までの対戦成績は出すので、枠は常に用意する。
     const upcoming = !m.e.completed && !m.e.live;
-    const preview  = upcoming
-        ? `<div id="mw-preview">${mwPreviewCache[m.e.id] ?? '<div class="mw-preview-loading"><div class="spinner"></div></div>'}</div>`
-        : '';
+    const preview  = `<div id="mw-preview">${mwPreviewCache[m.e.id] ?? '<div class="mw-preview-loading"><div class="spinner"></div></div>'}</div>`;
 
     el.innerHTML = nav + back + `
     <div class="mw-view" ontouchstart="mwTouchStart(event)" ontouchend="mwTouchEnd(event)">
         <div class="mw-slide${dir ? ' in-' + dir : ''}">${heroCard(m)}${preview}${otherFixtures(m)}</div>
     </div>`;
 
-    if (upcoming && mwPreviewCache[m.e.id] === undefined) fillPreview(m, ++mwToken);
+    if (mwPreviewCache[m.e.id] === undefined) fillPreview(m, ++mwToken);
 
     // 日程タブを開いていなくても🎟が確定値になるようにする
     if (upcoming && m.e.isHome) getPresales().then(map => {
@@ -2051,28 +2050,38 @@ function renderMatchweek(dir) {
     });
 }
 
-// 予定試合のプレビュー（旧「次の試合」タブの内容）
+// 試合カードの付加情報（旧「次の試合」タブの内容）
 let mwPreviewCache = {};   // eventId → HTML
 let mwToken = 0;           // 連打で古い取得結果が描画されるのを防ぐ
 
+// 同じ相手かどうか。公式サイト由来の試合は ESPN のチームIDを持たないため、
+// 片方でもIDが欠けていれば日本語表記で突き合わせる。TEAM_JP が ESPN 名を
+// 公式サイトと同じ表記に寄せてあるので、大会をまたいでも一致する。
+function sameOpponent(a, b) {
+    if (a.oppId && b.oppId) return a.oppId === b.oppId;
+    return !!a.oppTeam && a.oppTeam === b.oppTeam;
+}
+
 async function fillPreview(m, token) {
     const e = m.e;
+    // 終了・開催中の試合では天気と直近フォームに意味がないので対戦成績だけ出す
+    const upcoming = !e.completed && !e.live;
     let html = '';
     try {
         const info = await getSeasonInfo();
         // 会場・時刻が未確定、または予報期間(16日)より先の試合は取得自体を省く
-        const wxSkip = weatherSkipReason(e);
+        const wxSkip = upcoming ? weatherSkipReason(e) : null;
         const [oppEvents, weatherSlots, ourAll] = await Promise.all([
-            e.oppId ? fetchTeamSchedule(e.oppId).catch(() => null) : Promise.resolve(null),
-            wxSkip ? Promise.resolve(null) : fetchWeather(e.venue, e.date).catch(() => null),
+            upcoming && e.oppId ? fetchTeamSchedule(e.oppId).catch(() => null) : Promise.resolve(null),
+            upcoming && !wxSkip ? fetchWeather(e.venue, e.date).catch(() => null) : Promise.resolve(null),
             getSchedule().catch(() => []),
         ]);
 
-        // 直近フォームは過去シーズンも含め、今季対戦成績は現行シーズンのみを使う
+        // 直近フォームは過去シーズンも含め、今季対戦成績は現行シーズンのみを使う。
+        // 大会の枠は問わないので、天皇杯やルヴァンでの対戦も同じ相手として数える。
         const past = mergeEvents(ourAll, mwList.map(x => x.ev))
             .map(parseEvent).filter(p => p && p.completed && p.date < e.date);
-        // 公式サイト由来の試合は相手IDを持たないので、空ID同士で一致させない
-        const h2h  = past.filter(p => e.oppId && p.oppId === e.oppId && p.date >= (info.start || 0));
+        const h2h  = past.filter(p => sameOpponent(p, e) && p.date >= (info.start || 0));
 
         let oppResults = [];
         if (oppEvents) {
@@ -2085,9 +2094,9 @@ async function fillPreview(m, token) {
                 .slice(-5);
         }
 
-        html = buildWeather(weatherSlots, e.venue, wxSkip)
-             + buildH2H(h2h, e.oppTeam)
-             + buildFormBoth(past.slice(-5), oppResults, e.ourTeam, e.oppTeam);
+        html = (upcoming ? buildWeather(weatherSlots, e.venue, wxSkip) : '')
+             + buildH2H(h2h, e.oppTeam, upcoming)
+             + (upcoming ? buildFormBoth(past.slice(-5), oppResults, e.ourTeam, e.oppTeam) : '');
     } catch (err) {
         html = '';
     }
@@ -2548,13 +2557,15 @@ function resultForTeam(ev, teamId) {
 }
 
 // 今季対戦成績（前回/前々回… + 右側に通算戦績）
-function buildH2H(matches, oppTeam) {
-    const noMatch = `
+// 表示中の試合より前の対戦だけを数えるため、終了済みの試合では
+// 「今季対戦成績」だと当の試合を含むように読めてしまう。見出しを出し分ける。
+function buildH2H(matches, oppTeam, upcoming = true) {
+    const title = upcoming ? '今季対戦成績' : 'この試合までの今季対戦成績';
+    if (!matches.length) return `
     <div class="form-section">
-        <div class="form-label">今季対戦成績 vs ${oppTeam}</div>
-        <div style="font-size:0.8rem;color:#444">まだ対戦していません</div>
+        <div class="form-label">${title} vs ${oppTeam}</div>
+        <div style="font-size:0.8rem;color:#444">${upcoming ? 'まだ対戦していません' : 'この試合が今季初対戦でした'}</div>
     </div>`;
-    if (!matches.length) return noMatch;
 
     const w = matches.filter(e => e.ourScore > e.oppScore).length;
     const d = matches.filter(e => e.ourScore === e.oppScore).length;
@@ -2578,7 +2589,7 @@ function buildH2H(matches, oppTeam) {
 
     return `
     <div class="form-section">
-        <div class="form-label">今季対戦成績 vs ${oppTeam}</div>
+        <div class="form-label">${title} vs ${oppTeam}</div>
         <div class="h2h-container">
             <div class="h2h-matches">${rows}</div>
             <div class="h2h-overall">
