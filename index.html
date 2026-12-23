@@ -1062,6 +1062,17 @@
         }
         .weather-prob.high { color: #e74c3c; }
         .weather-prob.mid  { color: #e67e22; }
+        .weather-note {
+            background: #0e1018;
+            border: 1px solid #1e2030;
+            border-radius: 8px;
+            padding: 12px 10px;
+            text-align: center;
+            font-size: 0.72rem;
+            color: #5f6474;
+            font-weight: 600;
+            line-height: 1.5;
+        }
 
         /* ── REYSOL日程（縦スクロール一覧） ── */
         .sch-month {
@@ -1372,6 +1383,18 @@ const VENUE_SHORT_JP = {
     '柏':'三協フロンテア柏スタジアム','三協F柏':'三協フロンテア柏スタジアム',
     'フクアリ':'フクダ電子アリーナ','MUFG国立':'国立競技場','国立':'国立競技場',
     'Ｋスタ水戸':'ケーズデンキスタジアム水戸','ケーズ':'ケーズデンキスタジアム水戸',
+    // 天皇杯・ルヴァンのアウェイ会場。未登録だと STADIUM_COORDS を引けず
+    // 天気が出ないので、公式サイトが使う略称を対戦相手と突き合わせて全て並べた。
+    // 値は ESPN 由来の VENUE_JP と同じ表記に揃えること（命名権で呼称が変わっても
+    // STADIUM_COORDS のキーは据え置き、ここを足して吸収する）。
+    'Gスタ':'町田GIONスタジアム','U等々力':'Uvanceとどろきスタジアム by Fujitsu',
+    'メルスタ':'県立カシマサッカースタジアム','水戸信ス':'ケーズデンキスタジアム水戸',
+    'JFEス':'シティライトスタジアム','Eピース':'エディオンピースウイング広島',
+    'ピースタ':'長崎スタジアムシティ','アイスタ':'IAIスタジアム日本平',
+    'サンガS':'サンガスタジアム by KYOCERA','ノエスタ':'ノエビアスタジアム神戸',
+    'パナスタ':'パナソニックスタジアム吹田','ハナサカ':'ヨドコウ桜スタジアム',
+    'ベススタ':'ベスト電器スタジアム','味スタ':'味の素スタジアム',
+    '埼玉':'埼玉スタジアム2002','日産ス':'日産スタジアム','豊田ス':'トヨタスタジアム',
 };
 
 // ---- スタジアム座標 ----
@@ -1405,6 +1428,14 @@ const STADIUM_COORDS = {
     'Uvanceとどろきスタジアム by Fujitsu': { lat: 35.6123, lon: 139.6598 },
     'フクダ電子アリーナ':           { lat: 35.5860, lon: 140.1290 },
     'ケーズデンキスタジアム水戸':   { lat: 36.3690, lon: 140.4570 },
+    // ACLエリートのアウェイ会場。VENUE_JP に訳語だけあって座標がなく、
+    // 予報期間内でも天気が出せなかったので追加した。
+    // 取得時の timezone は Asia/Tokyo で固定する（現地時間ではなく日本時間の
+    // キックオフ時刻で照合するため）。
+    '浦項スティールヤード':         { lat: 36.0094, lon: 129.3597 },
+    '全州ワールドカップ競技場':     { lat: 35.8686, lon: 127.0633 },
+    'ラーチャブリースタジアム':     { lat: 13.5287, lon:  99.8139 },
+    'セントラルコーストスタジアム': { lat: -33.4269, lon: 151.3419 },
 };
 
 function toJP(n)     { return TEAM_JP[n]  || n || ''; }
@@ -1780,12 +1811,31 @@ function wmoToText(code) {
     return { emoji: '🌡️', text: '不明' };
 }
 
+// Open-Meteo の予報は当日を含む16日分（＝試合日の15日前から引ける）。
+const WEATHER_DAYS = 16;
+
+// 天気を出せないときの理由。出せるなら null を返す。
+// 理由を返さずに黙って非表示にしていたため、オフシーズンのように次節が
+// 予報期間より先にある時期は機能自体が壊れているように見えていた。
+function weatherSkipReason(e) {
+    if (!e.venue)                 return '会場が未定のため天気予報は表示できません';
+    if (!e.timeValid)             return 'キックオフ時刻が未定のため天気予報は表示できません';
+    if (!STADIUM_COORDS[e.venue]) return `${e.venue}は天気予報に対応していません`;
+    const openFrom = new Date(e.date.getTime() - (WEATHER_DAYS - 1) * 86400000);
+    openFrom.setHours(0, 0, 0, 0);
+    if (Date.now() < openFrom.getTime()) {
+        const d = openFrom.toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric' });
+        return `天気予報は${WEATHER_DAYS}日先までのため、${d}ごろから表示されます`;
+    }
+    return null;
+}
+
 async function fetchWeather(venue, kickoffDate) {
     const coords = STADIUM_COORDS[venue];
     if (!coords) return null;
     const { lat, lon } = coords;
     const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
-        `&hourly=weather_code,precipitation_probability,temperature_2m&timezone=Asia%2FTokyo&forecast_days=16`;
+        `&hourly=weather_code,precipitation_probability,temperature_2m&timezone=Asia%2FTokyo&forecast_days=${WEATHER_DAYS}`;
     const res = await fetch(url);
     if (!res.ok) return null;
     const data = await res.json();
@@ -1808,8 +1858,16 @@ async function fetchWeather(venue, kickoffDate) {
     return slots.length >= 3 ? slots : null;
 }
 
-function buildWeather(slots, venue) {
-    if (!slots || !slots.length) return '';
+function buildWeather(slots, venue, reason) {
+    // 予報が引けなかったときは理由を添えて枠だけ残す（無言で消さない）
+    if (!slots || !slots.length) {
+        const note = reason || '天気予報を取得できませんでした';
+        return `
+    <div class="weather-section">
+        <div class="form-label">スタジアム天気予報</div>
+        <div class="weather-note">${note}</div>
+    </div>`;
+    }
     const items = slots.map(s => {
         const { emoji } = wmoToText(s.code);
         const isKO    = s.offset === 0;
@@ -2002,10 +2060,11 @@ async function fillPreview(m, token) {
     let html = '';
     try {
         const info = await getSeasonInfo();
+        // 会場・時刻が未確定、または予報期間(16日)より先の試合は取得自体を省く
+        const wxSkip = weatherSkipReason(e);
         const [oppEvents, weatherSlots, ourAll] = await Promise.all([
             e.oppId ? fetchTeamSchedule(e.oppId).catch(() => null) : Promise.resolve(null),
-            // キックオフ時刻が未定、または予報範囲(16日)より先の試合は天気を出さない
-            e.venue && e.timeValid ? fetchWeather(e.venue, e.date).catch(() => null) : Promise.resolve(null),
+            wxSkip ? Promise.resolve(null) : fetchWeather(e.venue, e.date).catch(() => null),
             getSchedule().catch(() => []),
         ]);
 
@@ -2026,7 +2085,7 @@ async function fillPreview(m, token) {
                 .slice(-5);
         }
 
-        html = buildWeather(weatherSlots, e.venue)
+        html = buildWeather(weatherSlots, e.venue, wxSkip)
              + buildH2H(h2h, e.oppTeam)
              + buildFormBoth(past.slice(-5), oppResults, e.ourTeam, e.oppTeam);
     } catch (err) {
